@@ -1,0 +1,396 @@
+#!/bin/sh
+#-------------------------------------------------------------------------+
+# Copyright (C) 2025 OpenvSwitch Implementation for vm-bhyve
+# All rights reserved
+#
+# Redistribution and use in source and binary forms, with or without
+# modification, are permitted providing that the following conditions
+# are met:
+# 1. Redistributions of source code must retain the above copyright
+#    notice, this list of conditions and the following disclaimer.
+# 2. Redistributions in binary form must reproduce the above copyright
+#    notice, this list of conditions and the following disclaimer in the
+#    documentation and/or other materials provided with the distribution.
+#
+# THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESS OR
+# IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+# WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+# ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY
+# DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+# DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+# OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+# HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT,
+# STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING
+# IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+# POSSIBILITY OF SUCH DAMAGE.
+
+# OpenvSwitch implementation for vm-bhyve
+# This replaces FreeBSD bridge(4) with OpenvSwitch for virtual switching
+
+# check if ovs is available
+switch::ovs::check_ovs(){
+    which ovs-vsctl >/dev/null 2>&1 || util::err "OpenvSwitch not found - please install OpenvSwitch"
+    which ovs-ofctl >/dev/null 2>&1 || util::err "ovs-ofctl not found - please install OpenvSwitch"
+    
+    # check if ovs-vswitchd is running
+    pgrep ovs-vswitchd >/dev/null || util::err "ovs-vswitchd is not running - please start OpenvSwitch daemon"
+}
+
+# show configuration for an ovs switch
+#
+# @param string _name the switch name  
+# @param string _format output format
+#
+switch::ovs::show(){
+    local _name="$1"
+    local _format="$2"
+    local _bridge _addr _private _mtu _vlan _ports
+
+    switch::ovs::id "_bridge" "${_name}"
+    config::core::get "_addr" "addr_${_name}"
+    config::core::get "_private" "private_${_name}"
+    config::core::get "_mtu" "mtu_${_name}"
+    config::core::get "_vlan" "vlan_${_name}"
+    config::core::get "_ports" "ports_${_name}"
+
+    printf "${_format}" "${_name}" "ovs" "${_bridge}" "${_addr}" "${_private}" "${_mtu}" "${_vlan}" "${_ports}"
+}
+
+# create an ovs switch
+# this creates the configuration entry and the actual ovs bridge
+#
+switch::ovs::create(){
+    local _addr _if _vlan _bridge _mtu _priv
+    local _port_list _p _desc _rand
+
+    switch::ovs::check_ovs
+
+    # update the switch list
+    config::core::set "switch_list" "${_switch}" "1"
+    config::core::set "type_${_switch}" "ovs"
+
+    # store other settings
+    [ -n "${_if}" ] && config::core::set "ports_${_switch}" "${_if}"
+    [ -n "${_vlan}" ] && config::core::set "vlan_${_switch}" "${_vlan}"
+    [ -n "${_addr}" ] && config::core::set "addr_${_switch}" "${_addr}"
+    [ -n "${_mtu}" ] && config::core::set "mtu_${_switch}" "${_mtu}"
+    [ -n "${_priv}" ] && config::core::set "private_${_switch}" "${_priv}"
+
+    switch::ovs::init "${_switch}"
+}
+
+# initialise ovs switch
+# create the ovs bridge and configure it
+#
+# @param string _switch name of switch to initialise
+#
+switch::ovs::init(){
+    local _switch="$1"
+    local _bridge _addr _mtu _ports _vlan _private
+    local _port _port_list
+
+    switch::ovs::check_ovs
+    switch::ovs::id "_bridge" "${_switch}"
+
+    # see if bridge already exists
+    if ! ovs-vsctl br-exists "${_bridge}" >/dev/null 2>&1; then
+        
+        # create the ovs bridge
+        util::log "switch" "${_switch}" "creating ovs bridge ${_bridge}"
+        ovs-vsctl add-br "${_bridge}" || return 1
+
+        # set bridge description
+        ovs-vsctl set bridge "${_bridge}" other_config:description="${_switch}"
+
+        # set a random MAC for the bridge interface
+        _rand=$(openssl rand -hex 3 | sed 's/../&:/g; s/:$//')
+        ifconfig "${_bridge}" ether "58:9c:fc:${_rand}" >/dev/null 2>&1
+
+        switch::set_viid "${_switch}" "${_bridge}"
+    fi
+
+    # configure mtu if specified
+    config::core::get "_mtu" "mtu_${_switch}"
+    if [ -n "${_mtu}" ]; then
+        util::log "switch" "${_switch}" "setting mtu ${_mtu}"
+        ifconfig "${_bridge}" mtu "${_mtu}" >/dev/null 2>&1
+        ovs-vsctl set Interface "${_bridge}" mtu_request="${_mtu}"
+    fi
+
+    # assign ip address if configured
+    config::core::get "_addr" "addr_${_switch}"
+    if [ -n "${_addr}" ]; then
+        util::log "switch" "${_switch}" "setting address ${_addr}"
+        ifconfig "${_bridge}" inet "${_addr}" >/dev/null 2>&1
+    fi
+
+    # bring bridge up
+    ifconfig "${_bridge}" up >/dev/null 2>&1
+
+    # add any configured ports
+    config::core::get "_ports" "ports_${_switch}"
+    config::core::get "_vlan" "vlan_${_switch}"
+
+    if [ -n "${_ports}" ]; then
+        for _port in ${_ports}; do
+            switch::ovs::__configure_port "${_switch}" "${_port}" "${_vlan}"
+        done
+    fi
+}
+
+# configure a port on the ovs bridge
+# handles vlan configuration
+#
+# @param string _switch the switch name
+# @param string _port the port to configure  
+# @param string _vlan vlan id (optional)
+#
+switch::ovs::__configure_port(){
+    local _switch="$1"
+    local _port="$2" 
+    local _vlan="$3"
+    local _bridge
+
+    switch::ovs::id "_bridge" "${_switch}"
+
+    # check if port is already part of bridge
+    if ovs-vsctl port-to-br "${_port}" >/dev/null 2>&1; then
+        util::log "switch" "${_switch}" "port ${_port} already configured"
+        return 0
+    fi
+
+    # add port to bridge
+    util::log "switch" "${_switch}" "adding port ${_port} to ovs bridge ${_bridge}"
+    ovs-vsctl add-port "${_bridge}" "${_port}" || return 1
+
+    # configure vlan if specified
+    if [ -n "${_vlan}" ] && [ "${_vlan}" != "0" ]; then
+        util::log "switch" "${_switch}" "setting vlan ${_vlan} on port ${_port}"
+        ovs-vsctl set port "${_port}" tag="${_vlan}"
+    fi
+
+    # configure private mode if enabled
+    config::core::get "_private" "private_${_switch}"
+    if util::yesno "${_private}"; then
+        # Set port to be isolated (no inter-port communication)
+        ovs-vsctl set port "${_port}" other_config:protected=true
+    fi
+
+    return 0
+}
+
+# remove an ovs switch
+# 
+# @param string _switch name of the switch
+#
+switch::ovs::remove(){
+    local _switch="$1"
+    local _bridge
+
+    switch::ovs::check_ovs
+    switch::ovs::id "_bridge" "${_switch}"
+
+    # remove the ovs bridge if it exists
+    if ovs-vsctl br-exists "${_bridge}" >/dev/null 2>&1; then
+        util::log "switch" "${_switch}" "removing ovs bridge ${_bridge}"
+        ovs-vsctl del-br "${_bridge}"
+    fi
+}
+
+# add a member interface to ovs switch
+#
+# @param string _switch name of the switch
+# @param string _if the interface to add
+#
+switch::ovs::add_member(){
+    local _switch="$1"
+    local _if="$2"
+    local _curr_ports _vlan
+
+    [ -z "${_switch}" -o -z "${_if}" ] && return 1
+
+    # check interface exists
+    ifconfig "${_if}" >/dev/null 2>&1 || util::err "interface ${_if} does not exist"
+
+    # get current port list
+    config::core::get "_curr_ports" "ports_${_switch}"
+    config::core::get "_vlan" "vlan_${_switch}"
+
+    # add to port list if not already there
+    echo " ${_curr_ports} " | grep -q " ${_if} "
+    if [ $? -ne 0 ]; then
+        config::core::set "ports_${_switch}" "${_curr_ports} ${_if}"
+        switch::ovs::__configure_port "${_switch}" "${_if}" "${_vlan}"
+    fi
+}
+
+# remove a member interface from ovs switch
+#
+# @param string _switch name of the switch
+# @param string _if the interface to remove
+#
+switch::ovs::remove_member(){
+    local _switch="$1"
+    local _if="$2"
+    local _curr_ports _new_ports _port _bridge
+
+    [ -z "${_switch}" -o -z "${_if}" ] && return 1
+
+    switch::ovs::id "_bridge" "${_switch}"
+
+    # remove from ovs bridge
+    if ovs-vsctl port-to-br "${_if}" >/dev/null 2>&1; then
+        util::log "switch" "${_switch}" "removing port ${_if} from ovs bridge ${_bridge}"
+        ovs-vsctl del-port "${_bridge}" "${_if}"
+    fi
+
+    # update port list in config
+    config::core::get "_curr_ports" "ports_${_switch}"
+    _new_ports=""
+    
+    for _port in ${_curr_ports}; do
+        [ "${_port}" != "${_if}" ] && _new_ports="${_new_ports} ${_port}"
+    done
+    
+    config::core::set "ports_${_switch}" "${_new_ports# }"
+}
+
+# configure vlan on ovs switch
+#
+# @param string _switch name of the switch
+# @param int _vlan the vlan number (0 to turn vlan off)
+#
+switch::ovs::vlan(){
+    local _switch="$1"
+    local _vlan="$2"
+    local _ports _port _bridge
+
+    switch::ovs::id "_bridge" "${_switch}"
+    config::core::get "_ports" "ports_${_switch}"
+
+    # update configuration
+    if [ "${_vlan}" = "0" ]; then
+        config::core::remove "vlan_${_switch}"
+    else
+        config::core::set "vlan_${_switch}" "${_vlan}"
+    fi
+
+    # apply vlan settings to all ports
+    for _port in ${_ports}; do
+        if [ "${_vlan}" = "0" ]; then
+            util::log "switch" "${_switch}" "removing vlan from port ${_port}"
+            ovs-vsctl remove port "${_port}" tag
+        else
+            util::log "switch" "${_switch}" "setting vlan ${_vlan} on port ${_port}"
+            ovs-vsctl set port "${_port}" tag="${_vlan}"
+        fi
+    done
+}
+
+# set or remove ip address on ovs bridge
+#
+# @param string _switch name of the switch
+# @param string _addr the ip address to add (or "none" to remove)
+#
+switch::ovs::address(){
+    local _switch="$1"
+    local _addr="$2"
+    local _bridge
+
+    switch::ovs::id "_bridge" "${_switch}"
+
+    if [ "${_addr}" = "none" ]; then
+        # remove all addresses
+        util::log "switch" "${_switch}" "removing addresses from ${_bridge}"
+        ifconfig "${_bridge}" inet delete >/dev/null 2>&1
+        config::core::remove "addr_${_switch}"
+    else
+        # add address
+        util::log "switch" "${_switch}" "setting address ${_addr} on ${_bridge}"
+        ifconfig "${_bridge}" inet "${_addr}" >/dev/null 2>&1
+        config::core::set "addr_${_switch}" "${_addr}"
+    fi
+}
+
+# get the ovs bridge name for a switch
+# use the same logic as standard switches for consistency
+#
+# @param string _var variable to put name into
+# @param string _switch the name of the switch
+#
+switch::ovs::id(){
+    local _var="$1"
+    local _switch="$2"
+    local _id
+
+    [ -z "${_switch}" ] && return 1
+
+    # use vm- prefix and truncate to fit bridge name limits
+    if [ ${#_switch} -le 12 ]; then
+        setvar "${_var}" "vm-${_switch}"
+    else
+        _id=$(echo "${_switch}" | cut -c1-12)
+        setvar "${_var}" "vm-${_id}"
+    fi
+}
+
+# create a network interface for a guest using ovs
+# relies heavily on variables set in the main vm::run function
+#
+# @modifies _func _devices
+# @return 1 if we don't get a tap device
+#
+switch::ovs::provision(){
+    local _bridge _mtu _private
+
+    # create tap interface
+    _tap=$(ifconfig tap create) || return 1
+    
+    switch::ovs::id "_bridge" "${_switch}"
+
+    # get bridge mtu to set on tap
+    config::core::get "_mtu" "mtu_${_switch}"
+
+    # set same mtu as bridge
+    if [ -n "${_mtu}" ]; then
+        ifconfig "${_tap}" mtu "${_mtu}" >/dev/null 2>&1
+    fi
+
+    # add tap to ovs bridge
+    util::log "guest" "${_name}" "adding tap interface ${_tap} to ovs bridge ${_bridge}"
+    ovs-vsctl add-port "${_bridge}" "${_tap}" || return 1
+
+    # configure vlan on tap if switch has vlan configured
+    config::core::get "_vlan" "vlan_${_switch}"
+    if [ -n "${_vlan}" ] && [ "${_vlan}" != "0" ]; then
+        ovs-vsctl set port "${_tap}" tag="${_vlan}"
+    fi
+
+    # configure private mode if enabled
+    config::core::get "_private" "private_${_switch}"
+    if util::yesno "${_private}"; then
+        ovs-vsctl set port "${_tap}" other_config:protected=true
+    fi
+
+    # configure span ports if configured
+    config::core::get "_span_ports" "span_${_switch}"
+    if [ -n "${_span_ports}" ]; then
+        for _span_port in ${_span_ports}; do
+            # Create mirror for span port functionality
+            _mirror_name="span-${_switch}-${_span_port}"
+            ovs-vsctl -- --id=@p get port "${_tap}" \
+                      -- --id=@m create mirror name="${_mirror_name}" select-all=true output-port=@p \
+                      -- set bridge "${_bridge}" mirrors=@m 2>/dev/null
+        done
+    fi
+
+    # bring tap interface up
+    ifconfig "${_tap}" up >/dev/null 2>&1
+
+    util::log "guest" "${_name}" "adding bhyve device ${_emulation} for ${_tap}"
+    _devices="${_devices} -s ${_bus}:${_slot}:${_func},${_emulation},${_tap}"
+    [ -n "${_mac}" ] && _devices="${_devices},mac=${_mac}"
+
+    _func=$((_func + 1))
+    return 0
+}

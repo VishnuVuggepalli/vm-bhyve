@@ -29,6 +29,7 @@
 . "${LIB}/vm-switch-netgraph"
 . "${LIB}/vm-switch-manual"
 . "${LIB}/vm-switch-standard"
+. "${LIB}/vm-switch-ovs"
 . "${LIB}/vm-switch-vale"
 . "${LIB}/vm-switch-vxlan"
 
@@ -50,6 +51,7 @@ switch::init(){
             case "${_type}" in
                 vxlan)    switch::vxlan::init "${_switch}" ;;
                 manual)   switch::manual::init "${_switch}" ;;
+                ovs)      switch::ovs::init "${_switch}" ;;
                 vale)     ;;
                 netgraph) ;;
                 *)        switch::standard::init "${_switch}" ;;
@@ -79,6 +81,7 @@ switch::list(){
                     vale)     switch::vale::show "${_switch}" "${_format}" ;;
                     vxlan)    switch::vxlan::show "${_switch}" "${_format}" ;;
                     manual)   switch::manual::show "${_switch}" "${_format}" ;;
+                    ovs)      switch::ovs::show "${_switch}" "${_format}" ;;
                     *)        switch::standard::show "${_switch}" "${_format}" ;;
                 esac
             done
@@ -147,6 +150,7 @@ switch::create(){
         standard) switch::standard::create ;;
         manual)   switch::manual::create ;;
         netgraph) switch::netgraph::create ;;
+        ovs)      switch::ovs::create ;;
         vale)     switch::vale::create ;;
         vxlan)    switch::vxlan::create ;;
         *)        util::err "invalid switch type - '${_type}'" ;;
@@ -171,6 +175,7 @@ switch::remove(){
         standard) switch::standard::remove "${_switch}" ;;
         manual)   switch::manual::remove "${_switch}" ;;
         netgraph) switch::netgraph::remove "${_switch}" ;;
+        ovs)      switch::ovs::remove "${_switch}" ;;
         vale)     switch::vale::remove "${_switch}" ;;
         vxlan)    switch::vxlan::remove "${_switch}" ;;
         *)        util::err "unable to remove switch of unknown type" ;;
@@ -209,6 +214,7 @@ switch::add_member(){
         standard) switch::standard::add_member "${_switch}" "${_if}" ;;
         manual)   switch::manual::add_member "${_switch}" "${_if}" ;;
         netgraph) switch::netgraph::add_member "${_switch}" "${_if}" ;;
+        ovs)      switch::ovs::add_member "${_switch}" "${_if}" ;;
         vale)     switch::vale::add_member "${_switch}" "${_if}" ;;
         vxlan)    switch::vxlan::add_member "${_switch}" "${_if}" ;;
         *)        util::err "unable to configure switch of unknown type" ;;
@@ -234,6 +240,7 @@ switch::remove_member(){
         standard) switch::standard::remove_member "${_switch}" "${_if}" ;;
         manual)   switch::manual::remove_member "${_switch}" "${_if}" ;;
         netgraph) switch::netgraph::remove_member "${_switch}" "${_if}" ;;
+        ovs)      switch::ovs::remove_member "${_switch}" "${_if}" ;;
         vale)     switch::vale::remove_member "${_switch}" "${_if}" ;;
         vxlan)    switch::vxlan::remove_member "${_switch}" "${_if}" ;;
         *)        util::err "unable to configure switch of unknown type" ;;
@@ -264,6 +271,7 @@ switch::vlan(){
         standard) switch::standard::vlan "${_switch}" "${_vlan}" ;;
         manual)   switch::manual::vlan "${_switch}" "${_vlan}" ;;
         netgraph) switch::netgraph::vlan "${_switch}" "${_vlan}" ;;
+        ovs)      switch::ovs::vlan "${_switch}" "${_vlan}" ;;
         vale)     switch::vale::vlan "${_switch}" "${_vlan}" ;;
         vxlan)    switch::vxlan::vlan "${_switch}" "${_vlan}" ;;
         *)        util::err "unable to configure switch of unknown type" ;;
@@ -288,7 +296,7 @@ switch::private(){
     switch::type "_type" "${_switch}" || util::err "specified switch does not appear to be valid"
 
     case "${_type}" in
-        standard|manual|vxlan)
+        standard|manual|vxlan|ovs)
             if util::yesno "${_priv}"; then
                 config::core::set "private_${_switch}" "yes"
             else
@@ -341,6 +349,7 @@ switch::address(){
 
     case "${_type}" in
         standard) switch::standard::address "${_switch}" "${_addr}" ;;
+        ovs)      switch::ovs::address "${_switch}" "${_addr}" ;;
         manual)   ;&
         netgraph) ;&
         vale)     ;&
@@ -394,6 +403,7 @@ switch::id(){
         vale)     switch::vale::id "${_var}" "${_switch}" ;;
         netgraph) switch::netgraph::id "${_var}" "${_switch}" ;;
         manual)   switch::manual::id "${_var}" "${_switch}" ;;
+        ovs)      switch::ovs::id "${_var}" "${_switch}" ;;
         *)        switch::standard::id "${_var}" "${_switch}" ;;
     esac
 }
@@ -459,6 +469,7 @@ switch::provision(){
     case "${_type}" in
         vale)     switch::vale::provision ;;
         netgraph) switch::netgraph::provision ;;
+        ovs)      switch::ovs::provision ;;
         standard) ;&
         manual)   ;&
         vxlan)    switch::standard::provision ;;
